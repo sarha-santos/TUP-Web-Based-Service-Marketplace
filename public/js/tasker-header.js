@@ -351,226 +351,6 @@ document.addEventListener('DOMContentLoaded', function () {
     }
     // No console.log here for "not found" as it's covered by the initial check when assigning notificationBellBtn
 
-    // --- Authentication and Session Management ---
-    
-    // Add function to clear all authentication data and prevent token confusion
-    function clearAllAuthData() {
-        console.log("TaskerHeader: Clearing all authentication data to prevent token confusion");
-        localStorage.removeItem('token');
-        localStorage.removeItem('user');
-        // Clear any other potential auth-related data
-        const keysToRemove = [];
-        for (let i = 0; i < localStorage.length; i++) {
-            const key = localStorage.key(i);
-            if (key && (key.includes('token') || key.includes('user') || key.includes('auth'))) {
-                keysToRemove.push(key);
-            }
-        }
-        keysToRemove.forEach(key => localStorage.removeItem(key));
-        currentUserForHeader = null;
-        token = null;
-    }
-    
-    // Add function to validate token consistency - only validates if both token and user data exist
-    function validateTokenConsistency() {
-        const currentToken = localStorage.getItem('token');
-        const currentUser = localStorage.getItem('user');
-        
-        // If no token, that's fine - user might not be logged in
-        if (!currentToken) {
-            return true; // Not logged in is a valid state
-        }
-        
-        // If token exists but no user data, that's also fine - user data will be fetched
-        if (!currentUser) {
-            console.log("TaskerHeader: Token exists but no user data - will be fetched during profile load");
-            return true; // User data will be fetched by fetchTaskerHeaderUserProfile
-        }
-        
-        // Only validate if both token and user data exist
-        try {
-            const tokenPayload = JSON.parse(atob(currentToken.split('.')[1]));
-            const userData = JSON.parse(currentUser);
-            
-            if (tokenPayload.userId !== userData._id) {
-                console.error(`TaskerHeader: TOKEN-USER MISMATCH DETECTED! Token userId: ${tokenPayload.userId}, User data ID: ${userData._id}. Clearing all auth data.`);
-                clearAllAuthData();
-                return false;
-            }
-            
-            // Check token expiry
-            if (tokenPayload.exp * 1000 < Date.now()) {
-                console.warn("TaskerHeader: Token has expired. Clearing auth data.");
-                clearAllAuthData();
-                return false;
-            }
-            
-            console.log("TaskerHeader: Token consistency validation passed");
-            return true;
-        } catch (e) {
-            console.error("TaskerHeader: Error validating token consistency:", e.message);
-            clearAllAuthData();
-            return false;
-        }
-    }
-
-    async function handleTaskerHeaderLogout(callApi = true) {
-        console.log("TaskerHeader: handleTaskerHeaderLogout called. Call API:", callApi); // Log at the beginning
-        if (callApi) {
-            const currentTokenOnLogout = localStorage.getItem('token');
-            if (currentTokenOnLogout) {
-                try {
-                    await fetch(`${API_BASE_URL}/api/auth/logout`, {
-                        method: 'POST',
-                        headers: { 'Authorization': `Bearer ${currentTokenOnLogout}` }
-                    });
-                } catch (error) { console.error("TaskerHeader: Error calling backend logout API:", error); }
-            }
-        }
-        if (socket && socket.readyState === WebSocket.OPEN) {
-            console.log("TaskerHeader: Closing WebSocket connection on logout.");
-            socket.close(1000, "User logged out"); // 1000 indicates a normal closure
-        }
-        localStorage.removeItem('token');
-        localStorage.removeItem('user');
-        currentUserForHeader = null;
-        token = null;
-        if (!isPublicPage()) {
-            if (!window.location.pathname.endsWith('login.html')) {
-                console.log("TaskerHeader: Redirecting to login.html from handleTaskerHeaderLogout.");
-                window.location.href = 'login.html';
-            }
-        } else {
-            updateHeaderProfileImage(null);
-            // Potentially update other UI elements that depend on login state for public pages
-        }
-    }
-    window.handleTaskerHeaderLogout = handleTaskerHeaderLogout; // Make global
-
-    async function fetchTaskerHeaderUserProfile() {
-        token = localStorage.getItem('token');        console.log("TaskerHeader: fetchTaskerHeaderUserProfile. Token from LS at START:", token ? token.substring(0,10)+"..." : "NULL");
-        if (!token) {
-            console.log("TaskerHeader: No token found in fetchTaskerHeaderUserProfile, attempting soft logout."); // Added log
-            handleTaskerHeaderLogout(false); // Attempt a soft logout which might redirect
-            return null;
-        }
-        try {
-            const response = await fetch(`${API_BASE_URL}/api/users/profile`, {
-                headers: {
-                    'Authorization': `Bearer ${token}`,
-                    'Cache-Control': 'no-cache, no-store, must-revalidate', // Ensure fresh data
-                    'Pragma': 'no-cache',
-                    'Expires': '0'
-                }
-            });
-            console.log("TaskerHeader: Profile fetch response status:", response.status);
-            if (!response.ok) {
-                if ((response.status === 401 || response.status === 403)) {
-                    if(!isPublicPage()){
-                        console.warn(`TaskerHeader: Profile fetch ${response.status}. Logging out.`);
-                        await handleTaskerHeaderLogout(false);
-                    } else {
-                         console.warn(`TaskerHeader: Profile fetch ${response.status} on public page. Clearing local data.`);
-                        localStorage.removeItem('token'); localStorage.removeItem('user'); token = null; currentUserForHeader = null;
-                    }
-                } else {
-                     console.error(`TaskerHeader: Profile fetch failed with status: ${response.status}`);
-                }
-                return null;
-            }
-            const freshUser = await response.json();
-            if (freshUser && freshUser._id) {
-                console.log("TaskerHeader: Profile fetched successfully:", freshUser.email);
-                localStorage.setItem('user', JSON.stringify(freshUser));
-                currentUserForHeader = freshUser;
-                console.log("TaskerHeader: Fetched user profile:", currentUserForHeader); // Added log
-                
-                // Now that both token and user data are available, validate consistency
-                if (!validateTokenConsistency()) {
-                    console.error("TaskerHeader: Token consistency validation failed after profile fetch. Logging out.");
-                    await handleTaskerHeaderLogout(false);
-                    return null;
-                }
-                
-                updateHeaderProfileImage(currentUserForHeader);
-                // Connect WebSocket only after user profile is fetched and token is confirmed valid
-                if (token) connectWebSocket(); // Moved WebSocket connection here
-            } else {
-                console.warn("TaskerHeader: Fetched profile data is invalid. Logging out.");
-                await handleTaskerHeaderLogout(false);
-            }
-            return null;
-        } catch (error) {
-            console.error('TaskerHeader: Error fetching user profile:', error.message); // Log specific error message
-            if (error.message.includes("token") || error.message.includes("auth")) { // More specific check
-                console.log("TaskerHeader: Auth error during profile fetch, logging out.");
-                await handleTaskerHeaderLogout(false);
-            }
-            return null;
-        }
-    }
-
-    // --- Burger Menu ---
-    if (burgerMenuToggleBtnTasker && taskerSidebar && mainPageContainer) {
-        burgerMenuToggleBtnTasker.addEventListener('click', (e) => {
-            console.log("TaskerHeader: Burger menu toggled."); // Added log
-            e.stopPropagation(); taskerSidebar.classList.toggle('open');
-            document.body.classList.toggle('sidebar-open-no-scroll', taskerSidebar.classList.contains('open'));
-        });
-        if (mainPageContainer !== document.body) { // Avoid issues if mainPageContainer is body
-            mainPageContainer.addEventListener('click', () => {
-                if (taskerSidebar.classList.contains('open')) {
-                    taskerSidebar.classList.remove('open');
-                    document.body.classList.remove('sidebar-open-no-scroll');
-                }
-            });
-        }
-        taskerSidebar.querySelectorAll('a').forEach(link => {
-            link.addEventListener('click', () => {
-                if (taskerSidebar.classList.contains('open')) {
-                    taskerSidebar.classList.remove('open');
-                    document.body.classList.remove('sidebar-open-no-scroll');
-                }
-            });
-        });
-    }
-
-    // --- Orders Dropdown ---
-    if (ordersDropdownTrigger && ordersDropdownMenu) {
-        ordersDropdownTrigger.addEventListener('click', function(event) {
-            event.preventDefault();
-            event.stopPropagation();
-            console.log("TaskerHeader: Orders dropdown toggled.");
-            const isShown = ordersDropdownMenu.classList.toggle('show');
-            if (isShown && notificationDropdown && notificationDropdown.classList.contains('show')) {
-                notificationDropdown.classList.remove('show');
-                console.log("TaskerHeader: Hiding notification dropdown because orders dropdown was opened.");
-            }
-        });
-    }
-
-    // --- Notification Bell Dropdown ---
-    if (notificationBellBtn) {
-        notificationBellBtn.addEventListener('click', function(event) {
-            event.preventDefault(); 
-            event.stopPropagation();
-            console.log("TaskerHeader: Notification bell clicked.");
-
-            if (notificationDropdown) { // Relies on the exhaustive search done at DOMContentLoaded
-                const isShown = notificationDropdown.classList.toggle('show');
-                console.log("TaskerHeader: Notification dropdown toggled. Currently shown:", isShown);
-
-                if (isShown && ordersDropdownMenu && ordersDropdownMenu.classList.contains('show')) {
-                    ordersDropdownMenu.classList.remove('show');
-                    console.log("TaskerHeader: Hiding orders dropdown because notification dropdown was opened.");
-                }
-            } else {
-                console.error("TaskerHeader: CRITICAL - Cannot toggle notification dropdown because it was NOT FOUND during initial page load. Check console logs from 'Initial Search' for details on why it failed. The HTML structure might not match expected patterns.");
-            }
-        });
-    }
-    // No console.log here for "not found" as it's covered by the initial check when assigning notificationBellBtn
-
     // --- API Call Functions ---
     async function makeAuthenticatedApiCall(url, options = {}, callerFunctionName = "unknown") {
         const currentToken = localStorage.getItem('token'); // Re-fetch token just before the call
@@ -867,6 +647,148 @@ document.addEventListener('DOMContentLoaded', function () {
                 handleTaskerHeaderLogout(false); 
             }
         }
+    }
+
+    // --- WebSocket Setup and Event Handling ---
+    function connectWebSocket() {
+        if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
+            console.log('TaskerHeader: WebSocket already open or connecting.');
+            return;
+        }
+        if (!token) {
+            console.log('TaskerHeader: No token, WebSocket connection not initiated.');
+            return;
+        }
+
+        const wsUrl = API_BASE_URL.replace(/^http/, 'ws');
+        socket = new WebSocket(`${wsUrl}?token=${token}`);
+
+        socket.onopen = () => {
+            console.log('TaskerHeader: WebSocket connection established.');
+            // Optionally send a ping or initial message if your server expects it
+            // socket.send(JSON.stringify({ type: 'client_ready', userId: currentUserForHeader?._id }));
+        };
+
+        socket.onmessage = (event) => {
+            try {
+                const message = JSON.parse(event.data);
+                console.log('TaskerHeader: WebSocket message received:', message);
+
+                if (message.type === 'new_notification') {
+                    fetchNotifications(); // Refresh notifications list
+                    updateUnreadNotificationCount(true); // Increment or re-fetch count
+                    // Potentially show a toast/visual cue
+                    showToast('New notification received!'); 
+                } else if (message.type === 'notification_read' || message.type === 'all_notifications_read') {
+                    fetchNotifications(); // Refresh notifications list
+                    updateUnreadNotificationCount(); // Re-fetch count
+                } else if (message.type === 'new_message') {
+                    console.log('TaskerHeader: new_message received via WebSocket', message.data);
+                    fetchUnreadMessageCount(); // Update the unread message count in the header
+                    // If on messages.html, this event should also be handled there to update the UI.
+                    // We can also emit a custom event for other scripts to listen to:
+                    document.dispatchEvent(new CustomEvent('websocket_new_message', { detail: message.data }));
+                    showToast(`New message from ${message.data?.sender?.firstName || 'a user'}!`);
+                } else if (message.type === 'connection_confirmed') {
+                    console.log('TaskerHeader: WebSocket connection confirmed by server:', message);
+                    if (currentUserForHeader && message.userId !== currentUserForHeader._id) {
+                        console.warn(`TaskerHeader: WebSocket user ID ${message.userId} does not match current user ${currentUserForHeader._id}. This might indicate an issue.`);
+                        // Potentially re-authenticate or alert the user
+                    }
+                }
+                // Add more event types as needed (e.g., for chat, order updates)
+
+            } catch (error) {
+                console.error('TaskerHeader: Error processing WebSocket message:', error);
+            }
+        };
+
+        socket.onclose = (event) => {
+            console.log(`TaskerHeader: WebSocket connection closed. Code: ${event.code}, Reason: ${event.reason}`);
+            // Implement reconnection logic if desired
+            // For example, try to reconnect after a delay
+            // setTimeout(connectWebSocket, 5000); // Reconnect after 5 seconds
+        };
+
+        socket.onerror = (error) => {
+            console.error('TaskerHeader: WebSocket error:', error);
+            // Handle errors, possibly try to reconnect
+        };
+    }
+
+    // --- Unread Counts --- 
+    async function fetchUnreadMessageCount() {
+        if (!token) return;
+        try {
+            const response = await fetch(`${API_BASE_URL}/api/messages/unread-count`, {
+                headers: { 'Authorization': `Bearer ${token}` }
+            });
+            if (!response.ok) {
+                if (response.status === 401) handleAuthError("fetchUnreadMessageCount");
+                throw new Error(`HTTP error! status: ${response.status}`);
+            }
+            const data = await response.json();
+            updateMessageCountUI(data.unreadCount);
+        } catch (error) {
+            console.error('TaskerHeader: Error fetching unread message count:', error);
+        }
+    }
+
+    function updateMessageCountUI(count) {
+        const messageCountBadge = document.getElementById('tasker-message-count-badge');
+        if (taskerMessagesIcon) { // Check if the icon itself exists
+            if (!messageCountBadge) {
+                console.warn("TaskerHeader: Message count badge element ('tasker-message-count-badge') not found. Cannot update UI.");
+                return;
+            }
+            if (count > 0) {
+                messageCountBadge.textContent = count > 9 ? '9+' : count.toString();
+                messageCountBadge.style.display = 'flex'; // Use flex for better centering if styled that way
+                taskerMessagesIcon.classList.add('has-unread');
+            } else {
+                messageCountBadge.style.display = 'none';
+                taskerMessagesIcon.classList.remove('has-unread');
+            }
+        } else {
+            // console.warn("TaskerHeader: Tasker messages icon not found, cannot update message count UI.");
+        }
+    }
+
+    async function initializeTaskerHeader() {
+        console.log("TaskerHeader: Initializing...");
+        if (isPublicPage() && !token) {
+            console.log("TaskerHeader: Public page and no token, skipping profile fetch and WebSocket connection.");
+            updateHeaderProfileImage(null); // Show default image or hide user-specific elements
+            // Hide elements that should only be visible to logged-in users
+            return;
+        }
+
+        if (!validateTokenConsistency()) {
+            console.warn("TaskerHeader: Token inconsistency detected. Aborting initialization and redirecting to login.");
+            // No need to call clearAllAuthData() here as validateTokenConsistency() already does it.
+            if (!isPublicPage()) { // Avoid redirect loops if already on a public page like login
+                window.location.href = '/login.html';
+            }
+            return;
+        }
+        
+        if (token) {
+            await fetchTaskerHeaderUserProfile();
+            fetchNotifications();
+            updateUnreadNotificationCount();
+            fetchUnreadMessageCount(); // Fetch initial message count
+            connectWebSocket(); // Initialize WebSocket connection
+        } else {
+            console.log("TaskerHeader: No token found. User is likely not logged in.");
+            updateHeaderProfileImage(null); // Ensure UI reflects logged-out state
+            // Hide elements that should only be visible to logged-in users
+            // e.g., logout button, profile links, etc.
+            if (!isPublicPage()) {
+                console.log("TaskerHeader: Not a public page and no token, redirecting to login.");
+                // window.location.href = '/login.html'; // Consider if this is too aggressive
+            }
+        }
+        setupEventListeners();
     }
 
     // --- Global Click Listener to Close Dropdowns ---

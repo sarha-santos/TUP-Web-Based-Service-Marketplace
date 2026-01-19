@@ -9,7 +9,6 @@ const { createNotification } = require('./notificationRoutes'); // Corrected imp
 // POST /api/messages/send
 router.post('/send', auth, async (req, res) => { 
     const { recipientId, gigId, content } = req.body;
-    // Corrected: Use req.user from auth middleware instead of req.session
     const senderId = req.user._id; 
     const senderUsername = req.user.username || req.user.firstName; // Adjust if username field is different
 
@@ -28,27 +27,51 @@ router.post('/send', auth, async (req, res) => {
             return res.status(404).json({ message: 'Gig not found.' });
         }
 
-        const message = new Message({
+        const newMessage = new Message({ // Renamed to newMessage to avoid conflict with ws message
             sender: senderId,
             recipient: recipientId,
             gig: gigId,
             content
         });
 
-        await message.save();
+        await newMessage.save();
 
-        // Create a notification for the recipient
-        // Corrected: Use senderUsername from req.user
-        // Corrected: Adjust parameters for createNotification
+        // Populate sender details for the WebSocket message and notification
+        const populatedMessage = await Message.findById(newMessage._id)
+            .populate('sender', 'firstName lastName profilePictureUrl _id')
+            .populate('recipient', 'firstName lastName profilePictureUrl _id')
+            .populate('gig', 'title _id') // Assuming Gig model has 'title'
+            .lean();
+
+
+        // --- WebSocket Real-time Update ---
+        const wsClients = req.app.locals.wsClients;
+        if (wsClients && wsClients.has(recipientId.toString())) {
+            const recipientSocket = wsClients.get(recipientId.toString());
+            if (recipientSocket && recipientSocket.readyState === recipientSocket.OPEN) { // Check if OPEN (WebSocket.OPEN is 1)
+                recipientSocket.send(JSON.stringify({
+                    type: 'new_message',
+                    data: populatedMessage 
+                }));
+                console.log(`Sent new_message WS to recipient ${recipientId}`);
+            } else {
+                console.log(`Recipient ${recipientId} found in wsClients but socket not open. State: ${recipientSocket ? recipientSocket.readyState : 'N/A'}`);
+            }
+        } else {
+            console.log(`Recipient ${recipientId} not connected via WebSocket or wsClients not available.`);
+        }
+        // --- End WebSocket ---
+
+
         await createNotification(
             recipientId,
-            'new_message', // type
-            `New message from ${senderUsername}`,
-            `You have a new message from ${senderUsername} regarding "${gig.title}"`,
-            '/messages.html' // link - Updated to messages.html
+            'new_message', 
+            `New message from ${populatedMessage.sender.firstName}`, // Use populated sender name
+            `You have a new message from ${populatedMessage.sender.firstName} regarding "${populatedMessage.gig.title}"`,
+            '/messages.html' 
         );
 
-        res.status(201).json({ message: 'Message sent successfully.', data: message });
+        res.status(201).json({ message: 'Message sent successfully.', data: populatedMessage });
     } catch (error) {
         console.error('Error sending message:', error);
         res.status(500).json({ message: 'Server error while sending message.' });

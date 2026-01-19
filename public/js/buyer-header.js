@@ -13,6 +13,7 @@ document.addEventListener('DOMContentLoaded', function () {
     let notificationDropdown = null;
     
     let currentUserForBuyerHeader = null; 
+    let socketBuyer; // WebSocket instance for buyer header
 
     if (!notificationBellBtn) {
         console.warn("BuyerHeader: Notification bell button (a[aria-label='Notifications']) not found.");
@@ -281,12 +282,124 @@ document.addEventListener('DOMContentLoaded', function () {
         }
     });
 
-    async function initializeBuyerHeader() {
-        const user = await fetchBuyerHeaderUserProfile(); 
-        if (user && token) {  
-            fetchUnreadNotificationCountForBuyerHeader(); 
-            fetchUnreadMessageCountForBuyerHeader(); // Added call
+    // --- WebSocket Setup and Event Handling ---
+    function connectBuyerWebSocket() {
+        if (socketBuyer && (socketBuyer.readyState === WebSocket.OPEN || socketBuyer.readyState === WebSocket.CONNECTING)) {
+            console.log('BuyerHeader: WebSocket already open or connecting.');
+            return;
         }
+        if (!token) {
+            console.log('BuyerHeader: No token, WebSocket connection not initiated.');
+            return;
+        }
+
+        const wsUrl = API_BASE_URL.replace(/^http/, 'ws');
+        socketBuyer = new WebSocket(`${wsUrl}?token=${token}`);
+
+        socketBuyer.onopen = () => {
+            console.log('BuyerHeader: WebSocket connection established.');
+        };
+
+        socketBuyer.onmessage = (event) => {
+            try {
+                const message = JSON.parse(event.data);
+                console.log('BuyerHeader: WebSocket message received:', message);
+
+                if (message.type === 'new_notification') {
+                    fetchAndDisplayNotificationsForBuyerHeader(); 
+                    fetchUnreadNotificationCountForBuyerHeader();
+                    // showBuyerToast('New notification received!'); // Assuming a showBuyerToast exists
+                } else if (message.type === 'notification_read' || message.type === 'all_notifications_read') {
+                    fetchAndDisplayNotificationsForBuyerHeader();
+                    fetchUnreadNotificationCountForBuyerHeader();
+                } else if (message.type === 'new_message') {
+                    console.log('BuyerHeader: new_message received via WebSocket', message.data);
+                    fetchUnreadMessageCount(); // Update the unread message count in the header
+                    // Dispatch a custom event for other scripts (e.g., messages.js) to listen to
+                    document.dispatchEvent(new CustomEvent('websocket_new_message', { detail: message.data }));
+                    // showBuyerToast(`New message from ${message.data?.sender?.firstName || 'a user'}!`);
+                } else if (message.type === 'connection_confirmed') {
+                    console.log('BuyerHeader: WebSocket connection confirmed by server:', message);
+                    if (currentUserForBuyerHeader && message.userId !== currentUserForBuyerHeader._id) {
+                        console.warn(`BuyerHeader: WebSocket user ID ${message.userId} does not match current user ${currentUserForBuyerHeader._id}.`);
+                    }
+                }
+
+            } catch (error) {
+                console.error('BuyerHeader: Error processing WebSocket message:', error);
+            }
+        };
+
+        socketBuyer.onclose = (event) => {
+            console.log(`BuyerHeader: WebSocket connection closed. Code: ${event.code}, Reason: ${event.reason}`);
+            // setTimeout(connectBuyerWebSocket, 5000); // Optional: Reconnect after 5 seconds
+        };
+
+        socketBuyer.onerror = (error) => {
+            console.error('BuyerHeader: WebSocket error:', error);
+        };
+    }
+
+    // --- Unread Message Count ---
+    async function fetchUnreadMessageCount() {
+        if (!token) return;
+        try {
+            const response = await fetch(`${API_BASE_URL}/api/messages/unread-count`, {
+                headers: { 'Authorization': `Bearer ${token}` }
+            });
+            if (!response.ok) {
+                if (response.status === 401) {
+                    // Potentially call a shared auth error handler if you have one
+                    console.error('BuyerHeader: Auth error fetching unread message count');
+                    await handleBuyerHeaderLogout(false); // Example: logout if unauthorized
+                }
+                throw new Error(`HTTP error! status: ${response.status}`);
+            }
+            const data = await response.json();
+            updateMessageCountUI(data.unreadCount);
+        } catch (error) {
+            console.error('BuyerHeader: Error fetching unread message count:', error);
+        }
+    }
+
+    function updateMessageCountUI(count) {
+        const messageIcon = document.querySelector('.main-header .desktop-nav-icons a[aria-label="Messages"]');
+        if (!messageIcon) {
+            // console.warn("BuyerHeader: Message icon not found. Cannot update UI.");
+            return;
+        }
+        let badge = messageIcon.querySelector('.message-count-badge'); // Use a specific class for message badge
+
+        if (count > 0) {
+            if (!badge) {
+                badge = document.createElement('span');
+                badge.className = 'message-count-badge notification-badge'; // Reuse notification-badge styling or create new
+                // Adjust positioning if necessary, similar to notification badge
+                messageIcon.style.position = 'relative'; 
+                messageIcon.appendChild(badge);
+            }
+            badge.textContent = count > 9 ? '9+' : count.toString();
+            badge.style.display = 'flex';
+        } else {
+            if (badge) {
+                badge.style.display = 'none'; // Or badge.remove() if you prefer to remove it
+            }
+        }
+    }
+
+    async function initializeBuyerHeader() {
+        console.log("BuyerHeader: Initializing...");
+        const user = await fetchBuyerHeaderUserProfile();
+        if (user) {
+            fetchUnreadNotificationCountForBuyerHeader();
+            fetchAndDisplayNotificationsForBuyerHeader(); // Initial fetch
+            fetchUnreadMessageCount(); // Fetch initial message count
+            connectBuyerWebSocket(); // Initialize WebSocket connection
+        } else {
+            console.log("BuyerHeader: No user found, limited initialization.");
+            updateBuyerHeaderProfileImages(null); // Ensure UI reflects logged-out state
+        }
+        setupBuyerEventListeners();
     }
 
     // Added function to fetch unread message count
